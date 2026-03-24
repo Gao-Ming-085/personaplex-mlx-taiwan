@@ -13,3 +13,4 @@ __pycache__/
 
 mlx-trace.json
 uv.lock
+venv/

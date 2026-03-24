@@ -18,6 +18,7 @@ import numpy as np
 import rustymimi
 import sentencepiece
 import sounddevice as sd
+import opencc
 
 from . import models, utils
 from .client_utils import AnyPrinter, Printer, RawPrinter
@@ -74,6 +75,9 @@ def full_warmup(audio_tokenizer, client_to_server, server_to_client, rounds: int
 def server(printer_q, client_to_server, server_to_client, args):
     def log(msg: str):
         printer_q.put_nowait((PrinterType.INFO, msg))
+
+    converter = opencc.OpenCC('s2twp.json')
+    converter.convert("預熱字典庫")  # Warm up
 
     lm_config = get_lm_config(args.lm_config, args.hf_repo)
     model_file, _ = get_or_download_model_file(
@@ -136,7 +140,7 @@ def server(printer_q, client_to_server, server_to_client, args):
                 text_value = int(text_token[0].item())
                 if text_value not in (0, 3):
                     piece = text_tokenizer.id_to_piece(text_value)  # type: ignore
-                    piece = piece.replace("▁", " ")
+                    piece = converter.convert(piece.replace("▁", " "))
                     printer_q.put_nowait((PrinterType.TOKEN, piece))
                 else:
                     printer_q.put_nowait((PrinterType.PENDING, ""))

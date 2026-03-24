@@ -21,6 +21,17 @@ import sentencepiece
 import sphn
 import webbrowser
 
+from deep_translator import GoogleTranslator
+import concurrent.futures
+
+executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+def warmup():
+    try:
+        GoogleTranslator(source='en', target='zh-TW').translate("warmup")
+    except Exception:
+        pass
+warmup()
+
 from . import models, utils
 from .persona_utils import (
     DEFAULT_HF_REPO,
@@ -99,7 +110,7 @@ class ServerState:
         )
 
         input_queue: queue.Queue[np.ndarray] = queue.Queue()
-        text_queue: queue.Queue[str] = queue.Queue()
+        text_queue = queue.Queue()
         audio_tokenizer = rustymimi.StreamTokenizer(self.mimi_file, num_codebooks=8)  # type: ignore
         opus_writer = sphn.OpusStreamWriter(SAMPLE_RATE)
         opus_reader = sphn.OpusStreamReader(SAMPLE_RATE)
@@ -149,9 +160,15 @@ class ServerState:
                 audio_tokenizer.encode(pcm)
 
         async def model_loop():
+            sentence_buffer = ""
             while True:
                 if close:
                     return
+
+                # Yield explicitly on every iteration to guarantee the event loop
+                # can dispatch WS messages in recv_loop and send_loop.
+                await asyncio.sleep(0)
+
                 tokens = audio_tokenizer.get_encoded()
                 if tokens is None:
                     await asyncio.sleep(0.001)
@@ -163,7 +180,24 @@ class ServerState:
                     text_value = int(text_token[0].item())
                     if text_value not in (0, 3):
                         piece = self.text_tokenizer.id_to_piece(text_value)  # type: ignore
-                        text_queue.put_nowait(piece.replace("▁", " "))
+                        val = piece.replace("▁", " ")
+                        text_queue.put_nowait((b"\x02", val))
+                        
+                        sentence_buffer += val
+                        if any(punc in val for punc in ['.', '!', '?', '\n']):
+                            text_to_translate = sentence_buffer.strip()
+                            sentence_buffer = ""
+                            if len(text_to_translate) > 1 and any(c.isalpha() for c in text_to_translate):
+                                def translate_dispatch(text):
+                                    try:
+                                        t_zh = GoogleTranslator(source='en', target='zh-TW').translate(text)
+                                        t_vi = GoogleTranslator(source='en', target='vi').translate(text)
+                                        if t_zh: text_queue.put_nowait((b"\x03", t_zh + " "))
+                                        if t_vi: text_queue.put_nowait((b"\x04", t_vi + " "))
+                                    except Exception:
+                                        pass
+                                executor.submit(translate_dispatch, text_to_translate)
+
                 audio_tokens = self.gen.last_audio_tokens()
                 if audio_tokens is not None:
                     audio_tokenizer.decode(np.array(audio_tokens).astype(np.uint32))
@@ -187,9 +221,9 @@ class ServerState:
                             close = True
                             return
                 try:
-                    text = text_queue.get(block=False)
+                    msg_type, text = text_queue.get(block=False)
                     try:
-                        await ws.send_bytes(b"\x02" + text.encode("utf-8"))
+                        await ws.send_bytes(msg_type + text.encode("utf-8"))
                     except aiohttp.ClientConnectionResetError:
                         close = True
                         return
@@ -231,7 +265,7 @@ def main():
     parser.add_argument("--moshi-weight", type=str)
     parser.add_argument("--mimi-weight", type=str)
     parser.add_argument("-q", "--quantized", type=int, choices=[4, 8])
-    parser.add_argument("--steps", default=4000, type=int)
+    parser.add_argument("--steps", default=72000, type=int)
     parser.add_argument("--hf-repo", type=str, default=DEFAULT_HF_REPO)
     parser.add_argument("--lm-config", type=str)
     parser.add_argument("--voice", type=str, default="NATF2")
